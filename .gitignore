@@ -1,0 +1,20 @@
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local run output if someone points the script at the project folder by mistake.
+00_flat_all/
+00_duplicates/
+00_small_duplicates/
+00_unknown_date/
+Screenshots/
+full_action_log.txt
+duplicates_report.txt
+small_files_report.txt
+summary.txt
+flat_manifest.csv
+
+# Local/import backups kept on this machine, not part of the published project.
+backup_before_download_import/
+imported_from_downloads/
+organize_photos.ps1
