@@ -2,6 +2,12 @@
 
 ## 2026-05-18
 
+- Added smarter source-folder analysis:
+  - extracts dates from file and folder names
+  - extracts event-like folder names when names are not just dates/camera numbers
+  - writes `analysis_report.csv`
+  - uses original source names for small-copy matching even after flat-folder conflict suffixes
+  - quarantines likely thumbnail/cache/small copies
 - Created the Windows photo organizer project.
 - Added `RUN_ME.bat` launcher for double-click startup.
 - Added `Organize-Photos.ps1` for recursive extraction, duplicate quarantine, small-copy quarantine, date sorting, screenshots sorting, and logs.

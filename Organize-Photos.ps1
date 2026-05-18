@@ -11,6 +11,7 @@ $LOGS        = "C:\Photos\Logs"           # Папка для логов
 $MIN_SIZE_KB = 500                        # Порог "маленького" файла (КБ)
 $MIN_WIDTH   = 800                        # Минимальная ширина (пикселей)
 $MIN_HEIGHT  = 600                        # Минимальная высота (пикселей)
+$USE_EVENT_FOLDERS = $true                # Добавлять название события из папок/имён, если оно найдено
 # ──────────────────────────────────────────────────────────
 
 $EXTENSIONS = @("*.jpg","*.jpeg","*.png","*.heic","*.raw",
@@ -27,11 +28,12 @@ $LOG_FULL      = Join-Path $LOGS "full_action_log.txt"
 $LOG_DUPES     = Join-Path $LOGS "duplicates_report.txt"
 $LOG_SMALL     = Join-Path $LOGS "small_files_report.txt"
 $LOG_SUMMARY   = Join-Path $LOGS "summary.txt"
+$LOG_ANALYSIS  = Join-Path $LOGS "analysis_report.csv"
 
 # ── Счётчики
 $cnt = @{
     found=0; extracted=0; exact_dupes=0
-    small_dupes=0; sorted=0; unknown=0; errors=0
+    small_dupes=0; sorted=0; unknown=0; named_events=0; filename_dates=0; errors=0
 }
 
 # ============================================================
@@ -103,6 +105,119 @@ function Get-ImageDimensions {
         $img.Dispose()
         return @{W=$w; H=$h}
     } catch { return @{W=0; H=0} }
+}
+
+function Convert-ToSafeFolderName {
+    param($name)
+    if ([string]::IsNullOrWhiteSpace($name)) { return $null }
+
+    $safe = $name -replace '[<>:"/\\|?*]', '_'
+    $safe = $safe -replace '\s+', '_'
+    $safe = $safe -replace '_+', '_'
+    $safe = $safe.Trim(' ', '.', '_')
+
+    if ($safe.Length -gt 70) {
+        $safe = $safe.Substring(0, 70).Trim(' ', '.', '_')
+    }
+
+    if ([string]::IsNullOrWhiteSpace($safe)) { return $null }
+    return $safe
+}
+
+function Get-DateFromText {
+    param($text)
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+
+    $patterns = @(
+        '(?<!\d)(?<y>19\d{2}|20\d{2})[-_. ]?(?<m>0[1-9]|1[0-2])[-_. ]?(?<d>0[1-9]|[12]\d|3[01])(?!\d)',
+        '(?<!\d)(?<d>0[1-9]|[12]\d|3[01])[-_. ](?<m>0[1-9]|1[0-2])[-_. ](?<y>19\d{2}|20\d{2})(?!\d)'
+    )
+
+    foreach ($pattern in $patterns) {
+        $match = [regex]::Match($text, $pattern)
+        if ($match.Success) {
+            try {
+                return [datetime]::new(
+                    [int]$match.Groups['y'].Value,
+                    [int]$match.Groups['m'].Value,
+                    [int]$match.Groups['d'].Value
+                )
+            } catch {}
+        }
+    }
+
+    return $null
+}
+
+function Get-EventNameFromText {
+    param($text)
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+
+    $clean = $text.ToLowerInvariant()
+    $clean = $clean -replace '\.[a-z0-9]+$', ' '
+    $clean = $clean -replace '(?<!\d)(19\d{2}|20\d{2})[-_. ]?(0[1-9]|1[0-2])[-_. ]?(0[1-9]|[12]\d|3[01])(?!\d)', ' '
+    $clean = $clean -replace '(?<!\d)(0[1-9]|[12]\d|3[01])[-_. ](0[1-9]|1[0-2])[-_. ](19\d{2}|20\d{2})(?!\d)', ' '
+    $clean = $clean -replace '(?<!\d)([01]\d|2[0-3])[-_. ]?([0-5]\d)[-_. ]?([0-5]\d)?(?!\d)', ' '
+    $clean = $clean -replace '[^0-9\p{L}]+', ' '
+
+    $stopWords = @(
+        'img','image','photo','photos','picture','pictures','dsc','dscn','dcim','camera',
+        'cam','vid','video','mov','wa','whatsapp','telegram','viber','copy','копия',
+        'thumb','thumbnail','small','preview','cache','mini','temp','tmp','edited',
+        'скрин','screenshot','screen','снимок','экрана','nokia','iphone','samsung'
+    )
+
+    $tokens = @()
+    foreach ($token in ($clean -split '\s+')) {
+        if ([string]::IsNullOrWhiteSpace($token)) { continue }
+        if ($token -match '^\d+$') { continue }
+        if ($token.Length -lt 3) { continue }
+        if ($stopWords -contains $token) { continue }
+        $tokens += $token
+    }
+
+    if ($tokens.Count -eq 0) { return $null }
+
+    $unique = New-Object System.Collections.Generic.List[string]
+    foreach ($token in $tokens) {
+        if (-not $unique.Contains($token)) { $unique.Add($token) }
+        if ($unique.Count -ge 6) { break }
+    }
+
+    return Convert-ToSafeFolderName ($unique -join '_')
+}
+
+function Get-RelativeSourcePath {
+    param($path)
+    $sourceFull = (Get-FullSafePath $SOURCE) + [System.IO.Path]::DirectorySeparatorChar
+    $fileFull = Get-FullSafePath $path
+    if ($fileFull.StartsWith($sourceFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $fileFull.Substring($sourceFull.Length)
+    }
+    return [System.IO.Path]::GetFileName($path)
+}
+
+function Get-PhotoAnalysis {
+    param($file)
+
+    $relativePath = Get-RelativeSourcePath $file.FullName
+    $sourceFolderText = [System.IO.Path]::GetDirectoryName($relativePath)
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+    $analysisText = "$sourceFolderText $baseName"
+    $dateFromName = Get-DateFromText $analysisText
+    $eventName = Get-EventNameFromText $analysisText
+    $isThumbLike = ($analysisText -match '(?i)(thumb|thumbnail|small|preview|cache|mini|\.tn|@eadir|копия)')
+
+    return [pscustomobject]@{
+        SourcePath = $file.FullName
+        RelativePath = $relativePath
+        OriginalName = $file.Name
+        OriginalBase = $baseName.ToLowerInvariant()
+        SizeBytes = $file.Length
+        DateFromName = if ($dateFromName) { $dateFromName.ToString('yyyy-MM-dd') } else { '' }
+        EventName = $eventName
+        IsThumbLike = $isThumbLike
+    }
 }
 
 function Confirm-Step {
@@ -190,8 +305,9 @@ $plan = @"
   1. Все файлы скопируются в: $FLAT
   2. Точные дубли (MD5) → $DUPES
   3. Мелкие копии (<${MIN_SIZE_KB}КБ / <${MIN_WIDTH}x${MIN_HEIGHT}px) → $SMALL_DUPES
-  4. Сортировка по дате EXIF → YYYY\YYYY-MM\YYYY-MM-DD\
-  5. Создание 4 лог-файлов в: $LOGS
+  4. Анализ имён и исходных папок: даты, события, thumb/cache/small-копии
+  5. Сортировка по EXIF, дате из имени или дате файла → YYYY\YYYY-MM\YYYY-MM-DD[_event]
+  6. Создание логов и analysis_report.csv в: $LOGS
 "@
 
 if (-not (Confirm-Step "ШАГ 1 — ПЛАН" $plan)) {
@@ -219,6 +335,7 @@ if (-not (Confirm-Step "ШАГ 2 — ИЗВЛЕЧЕНИЕ ФАЙЛОВ" "  Ко�
     Write-Host "  Пропуск шага 2." -ForegroundColor Yellow
 } else {
     $i = 0
+    $analysisRows = New-Object System.Collections.Generic.List[object]
     foreach ($f in $allFiles) {
         $i++
         Write-Progress -Activity "Извлечение файлов" -Status "$i / $($cnt.found)" `
@@ -226,7 +343,12 @@ if (-not (Confirm-Step "ШАГ 2 — ИЗВЛЕЧЕНИЕ ФАЙЛОВ" "  Ко�
         try {
             $dst = Get-UniqueDestPath $FLAT $f.Name
             Copy-Item $f.FullName $dst -Force
-            Write-Log "EXTRACT | $($f.FullName) → $dst"
+            $analysis = Get-PhotoAnalysis $f
+            $analysis | Add-Member -NotePropertyName FlatPath -NotePropertyValue $dst
+            $analysisRows.Add($analysis)
+            if ($analysis.EventName) { $cnt.named_events++ }
+            if ($analysis.DateFromName) { $cnt.filename_dates++ }
+            Write-Log "EXTRACT | $($f.FullName) → $dst | name_date=$($analysis.DateFromName) | event=$($analysis.EventName)"
             $cnt.extracted++
         } catch {
             Write-Log "ERROR   | EXTRACT | $($f.FullName) | $($_.Exception.Message)"
@@ -234,7 +356,10 @@ if (-not (Confirm-Step "ШАГ 2 — ИЗВЛЕЧЕНИЕ ФАЙЛОВ" "  Ко�
         }
     }
     Write-Progress -Activity "Извлечение файлов" -Completed
+    $analysisRows | Export-Csv -Path $LOG_ANALYSIS -NoTypeInformation -Encoding UTF8
     Write-Host "  ✓ Извлечено: $($cnt.extracted) файлов" -ForegroundColor Green
+    Write-Host "  ✓ Дат из имён   : $($cnt.filename_dates)" -ForegroundColor Green
+    Write-Host "  ✓ Событий найдено: $($cnt.named_events)" -ForegroundColor Green
 }
 
 # ============================================================
@@ -248,13 +373,23 @@ if (-not (Confirm-Step "ШАГ 3 — ДЕДУПЛИКАЦИЯ" "  Анализ �
     $total3 = $flatFiles.Count
     $hashMap  = @{}   # MD5 → первый файл
     $nameMap  = @{}   # BaseName → все файлы (для поиска мини-копий)
+    $analysisMap = @{}
     $i = 0
 
     Add-Content $LOG_DUPES "=== ОТЧЁТ О ДУБЛЯХ ===" -Encoding UTF8
 
+    if (Test-Path $LOG_ANALYSIS) {
+        foreach ($row in (Import-Csv -Path $LOG_ANALYSIS)) {
+            $analysisMap[$row.FlatPath] = $row
+        }
+    }
+
     # Группируем по имени для поиска мини-копий
     foreach ($f in $flatFiles) {
         $base = [System.IO.Path]::GetFileNameWithoutExtension($f.Name).ToLower()
+        if ($analysisMap.ContainsKey($f.FullName) -and $analysisMap[$f.FullName].OriginalBase) {
+            $base = $analysisMap[$f.FullName].OriginalBase
+        }
         if (-not $nameMap.ContainsKey($base)) { $nameMap[$base] = @() }
         $nameMap[$base] += $f
     }
@@ -287,6 +422,9 @@ if (-not (Confirm-Step "ШАГ 3 — ДЕДУПЛИКАЦИЯ" "  Анализ �
         $sizeKB = $f.Length / 1KB
         if ($sizeKB -lt $MIN_SIZE_KB) {
             $base = [System.IO.Path]::GetFileNameWithoutExtension($f.Name).ToLower()
+            if ($analysisMap.ContainsKey($f.FullName) -and $analysisMap[$f.FullName].OriginalBase) {
+                $base = $analysisMap[$f.FullName].OriginalBase
+            }
             $hasBigger = $nameMap[$base] | Where-Object {
                 $_.FullName -ne $f.FullName -and ($_.Length / 1KB) -ge $MIN_SIZE_KB
             }
@@ -300,12 +438,34 @@ if (-not (Confirm-Step "ШАГ 3 — ДЕДУПЛИКАЦИЯ" "  Анализ �
             }
         }
 
+        # ── Thumb/cache/small-копии по имени исходной папки или файла
+        if ($analysisMap.ContainsKey($f.FullName) -and $analysisMap[$f.FullName].IsThumbLike -eq 'True') {
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($f.Name).ToLower()
+            if ($analysisMap[$f.FullName].OriginalBase) {
+                $base = $analysisMap[$f.FullName].OriginalBase
+            }
+            $hasRealVersion = $nameMap[$base] | Where-Object {
+                $_.FullName -ne $f.FullName -and ($_.Length / 1KB) -ge $MIN_SIZE_KB
+            }
+            if ($hasRealVersion -or $sizeKB -lt $MIN_SIZE_KB) {
+                $dst = Get-UniqueDestPath $SMALL_DUPES $f.Name
+                Move-Item $f.FullName $dst -Force
+                $cnt.small_dupes++
+                Write-Log "DUPE_SMALL | $($f.FullName) → $dst | thumb/cache/small marker in source path"
+                Add-Content $LOG_SMALL "$($f.Name) | $([math]::Round($sizeKB,1)) КБ | thumb/cache/small marker in source path" -Encoding UTF8
+                continue
+            }
+        }
+
         # ── Мелкие копии по разрешению
         $ext = $f.Extension.ToLower()
         if ($ext -in @(".jpg",".jpeg",".png",".bmp",".tiff",".tif")) {
             $dim = Get-ImageDimensions $f.FullName
             if ($dim.W -gt 0 -and ($dim.W -lt $MIN_WIDTH -or $dim.H -lt $MIN_HEIGHT)) {
                 $base = [System.IO.Path]::GetFileNameWithoutExtension($f.Name).ToLower()
+                if ($analysisMap.ContainsKey($f.FullName) -and $analysisMap[$f.FullName].OriginalBase) {
+                    $base = $analysisMap[$f.FullName].OriginalBase
+                }
                 $hasBigger = $nameMap[$base] | Where-Object {
                     if ($_.FullName -eq $f.FullName) { return $false }
                     $otherDim = Get-ImageDimensions $_.FullName
@@ -336,6 +496,12 @@ if (-not (Confirm-Step "ШАГ 4 — СОРТИРОВКА" "  Распредел
 } else {
     $toSort = Get-ChildItem $FLAT -File
     $total4 = $toSort.Count
+    $analysisMap = @{}
+    if (Test-Path $LOG_ANALYSIS) {
+        foreach ($row in (Import-Csv -Path $LOG_ANALYSIS)) {
+            $analysisMap[$row.FlatPath] = $row
+        }
+    }
     $i = 0
 
     foreach ($f in $toSort) {
@@ -347,17 +513,34 @@ if (-not (Confirm-Step "ШАГ 4 — СОРТИРОВКА" "  Распредел
         $isScreenshot = $f.Name -match '(?i)(screenshot|screen|скрин|снимок.экрана)'
         $date = $null
         $noExif = $false
+        $dateSource = "UNKNOWN"
+        $eventName = $null
+
+        if ($analysisMap.ContainsKey($f.FullName)) {
+            $eventName = $analysisMap[$f.FullName].EventName
+        }
 
         # Пробуем EXIF
         $ext = $f.Extension.ToLower()
         if ($ext -in @(".jpg",".jpeg",".tiff",".tif")) {
             $date = Get-ExifDate $f.FullName
+            if ($date) { $dateSource = "EXIF" }
+        }
+
+        # Если EXIF нет, пробуем дату из имени файла или исходной папки
+        if (-not $date -and $analysisMap.ContainsKey($f.FullName) -and $analysisMap[$f.FullName].DateFromName) {
+            try {
+                $date = [datetime]::ParseExact($analysisMap[$f.FullName].DateFromName, 'yyyy-MM-dd', $null)
+                $noExif = $true
+                $dateSource = "FILENAME_DATE"
+            } catch {}
         }
 
         # Fallback на дату файла
         if (-not $date) {
             $date = $f.LastWriteTime
             $noExif = $true
+            $dateSource = "FILE_DATE"
         }
 
         try {
@@ -367,6 +550,9 @@ if (-not (Confirm-Step "ШАГ 4 — СОРТИРОВКА" "  Распредел
                 $yyyy = $date.ToString("yyyy")
                 $yyyymm = $date.ToString("yyyy-MM")
                 $yyyymmdd = $date.ToString("yyyy-MM-dd") + $(if ($noExif) {"_no_exif"} else {""})
+                if ($USE_EVENT_FOLDERS -and $eventName) {
+                    $yyyymmdd = "${yyyymmdd}_$eventName"
+                }
                 $targetDir = Join-Path $DEST "$yyyy\$yyyymm\$yyyymmdd"
             } else {
                 $targetDir = $UNKNOWN_DATE
@@ -380,8 +566,7 @@ if (-not (Confirm-Step "ШАГ 4 — СОРТИРОВКА" "  Распредел
             $dst = Get-UniqueDestPath $targetDir $f.Name
             Move-Item $f.FullName $dst -Force
             $cnt.sorted++
-            $exifTag = if ($noExif) {"FILE_DATE"} else {"EXIF"}
-            Write-Log "SORT | $($f.FullName) → $dst | $exifTag | $($date.ToString('yyyy-MM-dd'))"
+            Write-Log "SORT | $($f.FullName) → $dst | $dateSource | $($date.ToString('yyyy-MM-dd')) | event=$eventName"
         } catch {
             Write-Log "ERROR | SORT | $($f.FullName) | $($_.Exception.Message)"
             $cnt.errors++
@@ -407,6 +592,8 @@ $summary = @"
   Извлечено         : $($cnt.extracted)
   Точных дублей     : $($cnt.exact_dupes)
   Мелких копий      : $($cnt.small_dupes)
+  Дат из имён       : $($cnt.filename_dates)
+  Событий найдено   : $($cnt.named_events)
   Отсортировано     : $($cnt.sorted)
   Без даты          : $($cnt.unknown)
   Ошибок            : $($cnt.errors)
